@@ -9,9 +9,11 @@
 
 import { createClient } from "@libsql/client";
 import { drizzle } from "drizzle-orm/libsql";
+import path from "path";
 import * as schema from "./schema";
 
-const dbUrl = process.env.DATABASE_URL ?? "file:./data/greenroom.db";
+const dbPath = path.resolve(process.cwd(), "data/greenroom.db");
+const dbUrl = process.env.DATABASE_URL ?? `file:${dbPath}`;
 
 export const client = createClient({ url: dbUrl });
 export const db = drizzle(client, { schema });

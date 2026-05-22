@@ -125,6 +125,17 @@ export const deals = sqliteTable("deals", {
   bonusesJson: text("bonuses_json"),
   dealNotesFreetext: text("deal_notes_freetext"),
 
+  /** Locked at offer: how recoups interact with expense cap for settlement math */
+  settlementRecoupPolicy: text("settlement_recoup_policy", {
+    enum: ["outside_expense_cap", "inside_expense_cap"],
+  }),
+  termsLockedAt: integer("terms_locked_at", { mode: "timestamp" }),
+  agentAttestedBy: text("agent_attested_by"),
+  agentAttestedAt: integer("agent_attested_at", { mode: "timestamp" }),
+  /** docusign = signed in agent portal (simulated DocuSign envelope) */
+  attestationChannel: text("attestation_channel"),
+  attestationEnvelopeId: text("attestation_envelope_id"),
+
   createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
 });
 
@@ -278,6 +289,9 @@ export const settlements = sqliteTable("settlements", {
   recoupsJson: text("recoups_json"),
 
   signoffText: text("signoff_text"),
+  /** Agent / TM acknowledgment of the settlement worksheet (separate from venue signoff) */
+  agentSignoffText: text("agent_signoff_text"),
+  agentSignedAt: integer("agent_signed_at", { mode: "timestamp" }),
   notes: text("notes"),
 });
 

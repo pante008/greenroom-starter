@@ -88,11 +88,32 @@ You're logged in automatically as **Mariana Reyes**, lead booker at The Crescent
 
 ### Recommended path your first time through
 
-1. Open `/context` (the sidebar's "Where to start" link). 5-minute tour.
-2. Then `/shows`. Pick a Vs-deal show. Click **Settle**. See what's broken.
-3. Pick a Flat-deal show. Click **Settle**. See what works.
-4. Read `data/transcripts/*.md` and `data/ceo-memo.md`.
-5. Look at `data/dispute-thread.md`. Then press **⌘K** and search "Coastal Spell" to find the matching show.
+1. Open `/context` (sidebar **Where to start**). 5-minute tour.
+2. **`/portal`** — agent DocuSign flow (sign offer, lock recoup policy).
+3. **Coastal Spell** — sign at `/portal/sign/show_coastal_spell_dispute`, then settle.
+4. **`/shows/show_0000/settle`** — flat baseline worksheet.
+5. Read `data/dispute-thread.md`, `data/ceo-memo.md`, and `docs/MEMO.md` for your submission.
+
+### Case study prototype (this fork)
+
+- **All five deal types** settle in-app with transparent worksheets.
+- **Agent portal (DocuSign)** locks template + recoup policy at offer — booker cannot override.
+- **Coastal Spell** left unsigned so you can demo signing → locked settlement math.
+
+| Surface | URL |
+|---------|-----|
+| Agent portal | http://localhost:3000/portal |
+| Sign Coastal offer | http://localhost:3000/portal/sign/show_coastal_spell_dispute |
+| Settle Coastal (after sign) | http://localhost:3000/shows/show_coastal_spell_dispute/settle |
+| Flat baseline | http://localhost:3000/shows/show_0000/settle |
+
+```bash
+npm run db:reset && npm run dev
+```
+
+Submission: `docs/MEMO.md` (memo) · `docs/SUBMISSION.md` (checklist) · Loom script in memo §8.
+
+> **Clone note:** Run `npm run db:reset` after install — `data/greenroom.db` is not in git.
 
 ---
 
@@ -115,7 +136,7 @@ A few things worth knowing:
 
 **The deal `notes_freetext` field is the truth.** The structured fields (`guarantee_amount`, `percentage`, `bonuses_json`, `expense_cap`) are filled inconsistently. Mariana enters deals as prose because the structured fields don't model the actual deals well. This mismatch is part of the realism.
 
-**Vs deals come in flavors.** About a third of Vs deals are "standard." The rest mix in walkout pots, tier ratchets, and vs-gross variants. The current in-app tool can't settle most of these.
+**Vs deals come in flavors.** About a third of Vs deals are "standard." The rest mix in walkout pots, tier ratchets, and vs-gross variants. This prototype settles standard vs/net/door with worksheets; exotic variants are flagged, not fully modeled.
 
 **Settlements have a lifecycle.** The state machine runs draft → submitted → in_review → signed (or disputed) → revised → finalized → paid → voided.
 
@@ -137,7 +158,7 @@ We'd encourage you to read the data closely, query `data/greenroom.db` directly,
 data/
 ├── ceo-memo.md            # Pri's Q4 memo: "winning on completeness, losing on craft"
 ├── dispute-thread.md      # The March 2025 marketing-recoup dispute, in full
-├── greenroom.db           # SQLite database — pre-seeded, ready to go
+├── greenroom.db           # Generated locally via npm run db:reset (not committed)
 └── transcripts/
     ├── mariana.md         # 30-min interview with the booker
     ├── diego.md           # Tour manager perspective
@@ -169,7 +190,11 @@ components/
     sidebar.tsx             # Fixed sidebar with active nav state
     nav-links.tsx           # Client component for pathname-aware nav
 lib/
-  dealMath.ts               # The settlement engine (deliberately incomplete)
+  dealMath.ts               # Settlement engine (all standard deal types in prototype)
+  settlementTemplates.ts    # Per-deal-type contract templates
+  settlementReadiness.ts    # Pre-settle flags (hospitality, recoup ambiguity, etc.)
+components/settlement/
+  settlement-workspace.tsx  # Client worksheet + waterfall UI
   queries.ts                # Server-side data fetching (past shows only)
   format.ts                 # Money + date helpers
 db/

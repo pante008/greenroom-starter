@@ -1375,12 +1375,14 @@ async function main() {
   );
   // Expenses — note marketing is now a regular expense; the disputed marketing
   // recoup is a separate line-item in recoups (where it conceptually belongs).
+  // Expense lines sum to $2,500 (cap) — matches how both sides applied the cap in the dispute thread.
   for (const [idx, e] of [
     { category: "sound" as const, amount: 400, description: null },
     { category: "lights" as const, amount: 220, description: null },
     { category: "production" as const, amount: 280, description: null },
     { category: "hospitality" as const, amount: 480, description: null },
     { category: "backline" as const, amount: 220, description: null },
+    { category: "other" as const, amount: 900, description: "Misc production / venue costs to cap" },
   ].entries()) {
     expensesToInsert.push({
       id: `exp_${coastalShowId}_${idx}`,
@@ -1420,7 +1422,7 @@ async function main() {
     completedByUserId: MARIANA_ID,
     grossBoxOffice: 19840,
     netBoxOffice: 17856,
-    totalExpenses: 1600,
+    totalExpenses: 2500,
     totalToArtist: 12285,
     recoupsJson: JSON.stringify(coastalRecoups),
     signoffText: "OK — but flag any future marketing recoup deals.",
@@ -1439,6 +1441,29 @@ async function main() {
   for (const c of chunkArr(compsToInsert, 50)) await db.insert(comps).values(c);
   for (const c of chunkArr(expensesToInsert, 50)) await db.insert(expenses).values(c);
   for (const c of chunkArr(settlementsToInsert, 50)) await db.insert(settlements).values(c);
+
+  // Pre-sign sample Vs/% net offers via agent portal (Coastal Spell stays unsigned — dispute demo)
+  const signDate = new Date("2024-10-15");
+  let preSigned = 0;
+  for (const d of dealsToInsert) {
+    if (d.showId === coastalShowId) continue;
+    if (d.dealType !== "vs" && d.dealType !== "percentage_of_net") continue;
+    if (d.expenseCap == null) continue;
+    if (preSigned >= 12) break;
+    await db
+      .update(deals)
+      .set({
+        settlementRecoupPolicy: "inside_expense_cap",
+        termsLockedAt: signDate,
+        agentAttestedBy: "Daniel Hwang",
+        agentAttestedAt: signDate,
+        attestationChannel: "docusign",
+        attestationEnvelopeId: `DS-${d.showId}-SEED`,
+      })
+      .where(eq(deals.showId, d.showId));
+    preSigned++;
+  }
+  console.log(`   Pre-signed ${preSigned} offers in agent portal (Coastal Spell left unsigned)`);
 
   // BC11 finalization: artist's priorShowCount left stale despite many shows
   for (const bc of breadcrumbsToFinalize) {

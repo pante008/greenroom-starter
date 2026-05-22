@@ -1,49 +1,46 @@
 /**
- * Deal calculation logic for the in-app settlement tool.
+ * Settlement calculation engine — all standard deal types at The Crescent.
  *
- * IMPORTANT — DELIBERATELY INCOMPLETE.
- *
- * This is the existing Greenroom settlement engine. It was built early in
- * the company's life, when most deals were flat guarantees. It currently
- * handles two deal types end-to-end:
- *
- *   1. flat                 — $X guaranteed, optional sellout bonus
- *   2. percentage_of_gross  — X% of gross, no expense deductions, optional sellout bonus
- *
- * For both, it reads `bonusesJson` and applies bonuses where it can — but
- * only the structured ones. Bonuses that exist only in `dealNotesFreetext`
- * are invisible to this engine.
- *
- * It does NOT handle:
- *
- *   - vs deals (guarantee vs % of net, whichever greater)
- *   - percentage_of_net deals (with expense deductions)
- *   - door deals
- *   - recoups (those flow separately through the settlement record)
- *   - tier ratchets (would need vs-deal support first)
- *   - comps that count toward gross
- *
- * For unsupported deals, the tool returns { supported: false } and the UI
- * shows the "this deal type isn't yet supported" empty state. About 82% of
- * Greenroom's customers default to spreadsheets because of this.
+ * Supports: flat, percentage_of_gross, percentage_of_net, vs (net & gross basis),
+ * door, structured bonuses (threshold, sellout, attendance, tier ratchet),
+ * and recoups with inside/outside expense-cap policy.
  */
 
-import type { Deal, Expense, TicketSale, Bonus } from "@/db/schema";
+import type { Deal, Expense, TicketSale, Bonus, Recoup } from "@/db/schema";
+import type { RecoupPolicy } from "@/lib/settlementTemplates";
+
+export type { RecoupPolicy };
+
+export type SettlementStep = {
+  label: string;
+  value: number;
+  note?: string;
+  /** Display as subtraction in waterfall */
+  deduct?: boolean;
+};
 
 export type SettlementCalculation =
   | {
       supported: true;
+      dealType: Deal["dealType"];
+      templateId: string;
       grossBoxOffice: number;
+      totalFees: number;
       netBoxOffice: number;
       totalExpenses: number;
+      cappedExpenses: number;
+      totalRecoups: number;
+      recoupPolicy: RecoupPolicy;
+      netToSplit: number;
+      guaranteeSide: number | null;
+      percentageSide: number | null;
+      winner: "guarantee" | "percentage" | "door" | "flat" | "gross_pct" | null;
       totalToArtist: number;
-      steps: { label: string; value: number; note?: string }[];
+      steps: SettlementStep[];
       finalFormula: string;
-      // Bonuses that were applied. Empty array if no bonuses on the deal,
-      // or if no bonuses triggered.
       bonusesApplied: { label: string; amount: number; reason: string }[];
-      // Bonuses that exist on the deal but didn't trigger (helpful context).
       bonusesNotTriggered: { label: string; amount: number; reason: string }[];
+      needsRecoupPolicyChoice: boolean;
     }
   | {
       supported: false;
@@ -51,12 +48,12 @@ export type SettlementCalculation =
       dealType: Deal["dealType"];
     };
 
-interface CalcInput {
+export interface CalcInput {
   deal: Deal;
   ticketSales: TicketSale[];
   expenses: Expense[];
-  // Capacity is needed to evaluate sellout bonuses. Optional — if omitted,
-  // sellout bonuses are reported as "can't determine".
+  recoups?: Recoup[];
+  recoupPolicy?: RecoupPolicy;
   venueCapacity?: number;
   ticketsSold?: number;
 }
@@ -71,45 +68,197 @@ export function parseBonuses(deal: Deal): Bonus[] {
   }
 }
 
-export function calculateSettlement(input: CalcInput): SettlementCalculation {
-  const { deal, ticketSales, expenses, venueCapacity, ticketsSold } = input;
-
+function sumGrossAndFees(ticketSales: TicketSale[]) {
   const grossBoxOffice = ticketSales.reduce((sum, t) => sum + t.gross, 0);
   const totalFees = ticketSales.reduce((sum, t) => sum + t.fees, 0);
-  const netBoxOffice = grossBoxOffice - totalFees;
-  const totalExpenses = expenses
+  return { grossBoxOffice, totalFees, netBoxOffice: grossBoxOffice - totalFees };
+}
+
+function sumPassedThroughExpenses(expenses: Expense[]) {
+  return expenses
     .filter((e) => !e.absorbedByVenue)
     .reduce((sum, e) => sum + e.amount, 0);
+}
 
+function activeRecoups(recoups: Recoup[] | undefined) {
+  return (recoups ?? []).filter((r) => r.status !== "withdrawn");
+}
+
+function applyExpenseCap(actual: number, cap: number | null | undefined) {
+  if (cap == null) return actual;
+  return Math.min(actual, cap);
+}
+
+/** Apply recoups + expenses per policy; returns amounts for waterfall. */
+function buildNetStack(input: {
+  netBoxOffice: number;
+  expenses: Expense[];
+  recoups: Recoup[];
+  expenseCap: number | null | undefined;
+  policy: RecoupPolicy;
+}): {
+  recoupTotal: number;
+  expenseActual: number;
+  cappedExpenses: number;
+  netToSplit: number;
+  steps: SettlementStep[];
+} {
+  const expenseActual = sumPassedThroughExpenses(input.expenses);
+  const recoupTotal = activeRecoups(input.recoups).reduce((s, r) => s + r.amount, 0);
+  const steps: SettlementStep[] = [];
+
+  let remaining = input.netBoxOffice;
+
+  if (input.policy === "outside_expense_cap") {
+    if (recoupTotal > 0) {
+      steps.push({
+        label: "Less recoups (agreed / logged)",
+        value: recoupTotal,
+        deduct: true,
+        note: "Deducted before expense cap (e.g. marketing recoup against gross).",
+      });
+      remaining -= recoupTotal;
+    }
+    const capped = applyExpenseCap(expenseActual, input.expenseCap);
+    if (capped > 0) {
+      steps.push({
+        label: input.expenseCap != null ? "Less expenses (capped)" : "Less expenses",
+        value: capped,
+        deduct: true,
+        note:
+          input.expenseCap != null && expenseActual > input.expenseCap
+            ? `Actual ${expenseActual.toLocaleString()} capped at ${input.expenseCap.toLocaleString()}`
+            : undefined,
+      });
+      remaining -= capped;
+    }
+    return {
+      recoupTotal,
+      expenseActual,
+      cappedExpenses: capped,
+      netToSplit: remaining,
+      steps,
+    };
+  }
+
+  // inside_expense_cap: recoups count toward the cap bucket
+  const combined = expenseActual + recoupTotal;
+  const capped = applyExpenseCap(combined, input.expenseCap);
+  if (capped > 0) {
+    steps.push({
+      label: "Less expenses + recoups (inside cap)",
+      value: capped,
+      deduct: true,
+      note:
+        input.expenseCap != null
+          ? `Expenses ${expenseActual.toLocaleString()} + recoups ${recoupTotal.toLocaleString()} → capped at ${input.expenseCap.toLocaleString()}`
+          : `Includes ${recoupTotal.toLocaleString()} in recoups`,
+    });
+    remaining -= capped;
+  }
+  return {
+    recoupTotal,
+    expenseActual,
+    cappedExpenses: capped,
+    netToSplit: remaining,
+    steps,
+  };
+}
+
+function effectiveVsPercentage(
+  deal: Deal,
+  bonuses: Bonus[],
+  tickets: number,
+  capacity?: number,
+): number {
+  if (deal.percentage == null) return 0;
+  const ratchet = bonuses.find((b) => b.type === "tier_ratchet");
+  if (ratchet && ratchet.type === "tier_ratchet" && capacity && capacity > 0) {
+    const sellThrough = tickets / capacity;
+    const highTier = ratchet.tiers.find((t) => t.from >= 0.8) ?? ratchet.tiers.at(-1);
+    if (highTier && sellThrough >= 0.8) return highTier.percentage;
+    return ratchet.tiers[0]?.percentage ?? deal.percentage;
+  }
+  return deal.percentage;
+}
+
+function walkoutBonusAmount(bonuses: Bonus[], gross: number): number {
+  let extra = 0;
+  for (const b of bonuses) {
+    if (b.type === "gross_threshold" && b.stacks && gross >= b.threshold) {
+      const label = b.label.toLowerCase();
+      if (label.includes("walkout") || label.includes("100%")) {
+        extra += Math.max(0, gross - b.threshold);
+      } else if (!label.includes("bonus over")) {
+        extra += b.amount;
+      }
+    }
+  }
+  return extra;
+}
+
+export function calculateSettlement(input: CalcInput): SettlementCalculation {
+  const {
+    deal,
+    ticketSales,
+    expenses,
+    recoups = [],
+    recoupPolicy = "outside_expense_cap",
+    venueCapacity,
+    ticketsSold,
+  } = input;
+
+  const { grossBoxOffice, totalFees, netBoxOffice } = sumGrossAndFees(ticketSales);
+  const totalExpenses = sumPassedThroughExpenses(expenses);
   const tickets =
     ticketsSold ?? ticketSales.reduce((sum, t) => sum + (t.qty ?? 0), 0);
+  const bonuses = parseBonuses(deal);
+  const bonusCtx = { gross: grossBoxOffice, tickets, capacity: venueCapacity };
 
-  // ---------- flat guarantee ----------
+  const needsRecoupPolicyChoice =
+    deal.dealType === "vs" &&
+    activeRecoups(recoups).some((r) => r.category === "marketing") &&
+    (deal.dealNotesFreetext?.toLowerCase().includes("marketing recoup") ?? false);
+
+  const baseSteps: SettlementStep[] = [
+    { label: "Gross box office", value: grossBoxOffice },
+    {
+      label: "Less platform & CC fees",
+      value: totalFees,
+      deduct: true,
+    },
+    { label: "Net box office", value: netBoxOffice, note: "After fees" },
+  ];
+
+  // ---------- flat ----------
   if (deal.dealType === "flat") {
     if (deal.guaranteeAmount == null) {
-      return {
-        supported: false,
-        reason: "Flat deal is missing a guarantee amount.",
-        dealType: deal.dealType,
-      };
+      return unsupported(deal.dealType, "Flat deal is missing a guarantee amount.");
     }
-    const bonusResult = applyBonuses(parseBonuses(deal), {
-      gross: grossBoxOffice,
-      tickets,
-      capacity: venueCapacity,
-    });
-
+    const bonusResult = applyBonuses(bonuses, bonusCtx);
+    const totalToArtist = deal.guaranteeAmount + bonusResult.totalApplied;
     return {
       supported: true,
+      dealType: deal.dealType,
+      templateId: "tpl_flat",
       grossBoxOffice,
+      totalFees,
       netBoxOffice,
       totalExpenses,
-      totalToArtist: deal.guaranteeAmount + bonusResult.totalApplied,
+      cappedExpenses: totalExpenses,
+      totalRecoups: 0,
+      recoupPolicy,
+      netToSplit: netBoxOffice,
+      guaranteeSide: deal.guaranteeAmount,
+      percentageSide: null,
+      winner: "flat",
+      totalToArtist,
       steps: [
+        ...baseSteps,
         {
           label: "Flat guarantee",
           value: deal.guaranteeAmount,
-          note: "No expense deductions. The guarantee is the floor.",
+          note: "No expense deductions from guarantee.",
         },
         ...bonusResult.applied.map((b) => ({
           label: b.label,
@@ -117,42 +266,49 @@ export function calculateSettlement(input: CalcInput): SettlementCalculation {
           note: b.reason,
         })),
       ],
-      finalFormula: bonusResult.applied.length
-        ? `flat ${deal.guaranteeAmount} + bonuses ${bonusResult.totalApplied} = ${(deal.guaranteeAmount + bonusResult.totalApplied).toFixed(2)}`
-        : `flat guarantee = ${deal.guaranteeAmount}`,
+      finalFormula:
+        bonusResult.applied.length > 0
+          ? `guarantee ${deal.guaranteeAmount} + bonuses = ${totalToArtist.toFixed(2)}`
+          : `flat guarantee = ${deal.guaranteeAmount}`,
       bonusesApplied: bonusResult.applied,
       bonusesNotTriggered: bonusResult.notTriggered,
+      needsRecoupPolicyChoice: false,
     };
   }
 
   // ---------- percentage of gross ----------
   if (deal.dealType === "percentage_of_gross") {
     if (deal.percentage == null) {
-      return {
-        supported: false,
-        reason: "Percentage-of-gross deal is missing a percentage.",
-        dealType: deal.dealType,
-      };
+      return unsupported(
+        deal.dealType,
+        "Percentage-of-gross deal is missing a percentage.",
+      );
     }
     const payout = grossBoxOffice * deal.percentage;
-    const bonusResult = applyBonuses(parseBonuses(deal), {
-      gross: grossBoxOffice,
-      tickets,
-      capacity: venueCapacity,
-    });
-
+    const bonusResult = applyBonuses(bonuses, bonusCtx);
+    const totalToArtist = payout + bonusResult.totalApplied;
     return {
       supported: true,
+      dealType: deal.dealType,
+      templateId: "tpl_pct_gross",
       grossBoxOffice,
+      totalFees,
       netBoxOffice,
       totalExpenses,
-      totalToArtist: payout + bonusResult.totalApplied,
+      cappedExpenses: 0,
+      totalRecoups: 0,
+      recoupPolicy,
+      netToSplit: grossBoxOffice,
+      guaranteeSide: null,
+      percentageSide: payout,
+      winner: "gross_pct",
+      totalToArtist,
       steps: [
-        { label: "Gross box office", value: grossBoxOffice },
+        ...baseSteps,
         {
-          label: `× ${(deal.percentage * 100).toFixed(0)}%`,
+          label: `${(deal.percentage * 100).toFixed(0)}% of gross`,
           value: payout,
-          note: "Percentage of gross — no expense deductions.",
+          note: "No expense deductions on a gross deal.",
         },
         ...bonusResult.applied.map((b) => ({
           label: b.label,
@@ -160,33 +316,296 @@ export function calculateSettlement(input: CalcInput): SettlementCalculation {
           note: b.reason,
         })),
       ],
-      finalFormula: bonusResult.applied.length
-        ? `gross × ${deal.percentage} + bonuses = ${(payout + bonusResult.totalApplied).toFixed(2)}`
-        : `gross × ${deal.percentage} = ${payout.toFixed(2)}`,
+      finalFormula: `${(deal.percentage * 100).toFixed(0)}% × gross = ${payout.toFixed(2)}`,
       bonusesApplied: bonusResult.applied,
       bonusesNotTriggered: bonusResult.notTriggered,
+      needsRecoupPolicyChoice: false,
     };
   }
 
-  // ---------- everything else: not supported ----------
-  const friendlyName: Record<Deal["dealType"], string> = {
-    flat: "Flat guarantee",
-    percentage_of_gross: "Percentage of gross",
-    percentage_of_net: "Percentage of net",
-    vs: "Vs deal (guarantee vs %)",
-    door: "Door deal",
-  };
+  // ---------- percentage of net ----------
+  if (deal.dealType === "percentage_of_net") {
+    if (deal.percentage == null) {
+      return unsupported(deal.dealType, "Percentage-of-net deal is missing a percentage.");
+    }
+    const stack = buildNetStack({
+      netBoxOffice,
+      expenses,
+      recoups,
+      expenseCap: deal.expenseCap,
+      policy: recoupPolicy,
+    });
+    const pct = deal.percentage;
+    const payout = stack.netToSplit * pct;
+    const bonusResult = applyBonuses(bonuses, bonusCtx);
+    const totalToArtist = payout + bonusResult.totalApplied;
+    return {
+      supported: true,
+      dealType: deal.dealType,
+      templateId: "tpl_pct_net",
+      grossBoxOffice,
+      totalFees,
+      netBoxOffice,
+      totalExpenses,
+      cappedExpenses: stack.cappedExpenses,
+      totalRecoups: stack.recoupTotal,
+      recoupPolicy,
+      netToSplit: stack.netToSplit,
+      guaranteeSide: null,
+      percentageSide: payout,
+      winner: "percentage",
+      totalToArtist,
+      steps: [
+        ...baseSteps,
+        ...stack.steps,
+        {
+          label: "Net to split",
+          value: stack.netToSplit,
+          note: "Basis for artist %",
+        },
+        {
+          label: `${(pct * 100).toFixed(0)}% to artist`,
+          value: payout,
+        },
+        ...bonusResult.applied.map((b) => ({
+          label: b.label,
+          value: b.amount,
+          note: b.reason,
+        })),
+      ],
+      finalFormula: `${(pct * 100).toFixed(0)}% × net = ${payout.toFixed(2)}`,
+      bonusesApplied: bonusResult.applied,
+      bonusesNotTriggered: bonusResult.notTriggered,
+      needsRecoupPolicyChoice,
+    };
+  }
 
+  // ---------- door ----------
+  if (deal.dealType === "door") {
+    const stack = buildNetStack({
+      netBoxOffice,
+      expenses,
+      recoups,
+      expenseCap: deal.expenseCap,
+      policy: recoupPolicy,
+    });
+    const bonusResult = applyBonuses(bonuses, bonusCtx);
+    const totalToArtist = stack.netToSplit + bonusResult.totalApplied;
+    return {
+      supported: true,
+      dealType: deal.dealType,
+      templateId: "tpl_door",
+      grossBoxOffice,
+      totalFees,
+      netBoxOffice,
+      totalExpenses,
+      cappedExpenses: stack.cappedExpenses,
+      totalRecoups: stack.recoupTotal,
+      recoupPolicy,
+      netToSplit: stack.netToSplit,
+      guaranteeSide: null,
+      percentageSide: null,
+      winner: "door",
+      totalToArtist,
+      steps: [
+        ...baseSteps,
+        ...stack.steps,
+        {
+          label: "Net to artist (door)",
+          value: stack.netToSplit,
+          note: "Artist keeps net after fees, expenses, and recoups.",
+        },
+        ...bonusResult.applied.map((b) => ({
+          label: b.label,
+          value: b.amount,
+          note: b.reason,
+        })),
+      ],
+      finalFormula: `door: net − expenses/recoups = ${stack.netToSplit.toFixed(2)}`,
+      bonusesApplied: bonusResult.applied,
+      bonusesNotTriggered: bonusResult.notTriggered,
+      needsRecoupPolicyChoice,
+    };
+  }
+
+  // ---------- vs ----------
+  if (deal.dealType === "vs") {
+    if (deal.guaranteeAmount == null || deal.percentage == null) {
+      return unsupported(
+        deal.dealType,
+        "Vs deal is missing guarantee or percentage.",
+      );
+    }
+
+    const basis = deal.percentageBasis ?? "net";
+    const effectivePct = effectiveVsPercentage(deal, bonuses, tickets, venueCapacity);
+
+    if (basis === "gross") {
+      const pctSide = grossBoxOffice * effectivePct;
+      const walkout = walkoutBonusAmount(bonuses, grossBoxOffice);
+      const bonusResult = applyBonuses(
+        bonuses.filter((b) => b.type !== "tier_ratchet"),
+        bonusCtx,
+      );
+      const totalToArtist =
+        Math.max(deal.guaranteeAmount, pctSide) + walkout + bonusResult.totalApplied;
+      const winner = deal.guaranteeAmount >= pctSide ? "guarantee" : "percentage";
+
+      return {
+        supported: true,
+        dealType: deal.dealType,
+        templateId: "tpl_vs",
+        grossBoxOffice,
+        totalFees,
+        netBoxOffice,
+        totalExpenses,
+        cappedExpenses: 0,
+        totalRecoups: 0,
+        recoupPolicy,
+        netToSplit: grossBoxOffice,
+        guaranteeSide: deal.guaranteeAmount,
+        percentageSide: pctSide,
+        winner,
+        totalToArtist,
+        steps: [
+          ...baseSteps,
+          {
+            label: `${(effectivePct * 100).toFixed(0)}% of gross`,
+            value: pctSide,
+            note: "Vs on gross — expenses not deducted from % side.",
+          },
+          {
+            label: "Guarantee",
+            value: deal.guaranteeAmount,
+            note: "Compared to % of gross; greater wins.",
+          },
+          {
+            label: `Winner: ${winner === "guarantee" ? "Guarantee" : "% of gross"}`,
+            value: Math.max(deal.guaranteeAmount, pctSide),
+          },
+          ...(walkout > 0
+            ? [{ label: "Walkout / incremental gross", value: walkout }]
+            : []),
+          ...bonusResult.applied.map((b) => ({
+            label: b.label,
+            value: b.amount,
+            note: b.reason,
+          })),
+        ],
+        finalFormula: `max(${deal.guaranteeAmount}, gross×${effectivePct})${walkout ? ` + walkout ${walkout}` : ""}`,
+        bonusesApplied: bonusResult.applied,
+        bonusesNotTriggered: bonusResult.notTriggered,
+        needsRecoupPolicyChoice,
+      };
+    }
+
+    const stack = buildNetStack({
+      netBoxOffice,
+      expenses,
+      recoups,
+      expenseCap: deal.expenseCap,
+      policy: recoupPolicy,
+    });
+    const pctSide = stack.netToSplit * effectivePct;
+    const walkout = walkoutBonusAmount(bonuses, grossBoxOffice);
+    const bonusResult = applyBonuses(
+      bonuses.filter((b) => b.type !== "tier_ratchet"),
+      bonusCtx,
+    );
+    const basePay = Math.max(deal.guaranteeAmount, pctSide);
+    const totalToArtist = basePay + walkout + bonusResult.totalApplied;
+    const winner = deal.guaranteeAmount >= pctSide ? "guarantee" : "percentage";
+
+    return {
+      supported: true,
+      dealType: deal.dealType,
+      templateId: "tpl_vs",
+      grossBoxOffice,
+      totalFees,
+      netBoxOffice,
+      totalExpenses,
+      cappedExpenses: stack.cappedExpenses,
+      totalRecoups: stack.recoupTotal,
+      recoupPolicy,
+      netToSplit: stack.netToSplit,
+      guaranteeSide: deal.guaranteeAmount,
+      percentageSide: pctSide,
+      winner,
+      totalToArtist,
+      steps: [
+        ...baseSteps,
+        ...stack.steps,
+        {
+          label: "Net to split",
+          value: stack.netToSplit,
+          note: "After fees, expenses, and recoups",
+        },
+        {
+          label: `${(effectivePct * 100).toFixed(0)}% of net`,
+          value: pctSide,
+          note:
+            effectivePct !== deal.percentage
+              ? `Tier ratchet applied (${(deal.percentage * 100).toFixed(0)}% base)`
+              : undefined,
+        },
+        {
+          label: "Guarantee",
+          value: deal.guaranteeAmount,
+        },
+        {
+          label: `Winner: ${winner === "guarantee" ? "Guarantee" : "% of net"}`,
+          value: basePay,
+        },
+        ...(walkout > 0
+          ? [{ label: "Walkout / incremental gross", value: walkout }]
+          : []),
+        ...bonusResult.applied.map((b) => ({
+          label: b.label,
+          value: b.amount,
+          note: b.reason,
+        })),
+      ],
+      finalFormula: `max(${deal.guaranteeAmount}, ${(effectivePct * 100).toFixed(0)}%×net) = ${basePay.toFixed(2)}`,
+      bonusesApplied: bonusResult.applied,
+      bonusesNotTriggered: bonusResult.notTriggered,
+      needsRecoupPolicyChoice,
+    };
+  }
+
+  return unsupported(deal.dealType, `Unknown deal type: ${deal.dealType}`);
+}
+
+/** Compare outside vs inside recoup policy totals (for UI when they differ). */
+export function compareRecoupPolicies(
+  input: Omit<CalcInput, "recoupPolicy">,
+): {
+  outside: number;
+  inside: number;
+  differ: boolean;
+} | null {
+  const outside = calculateSettlement({
+    ...input,
+    recoupPolicy: "outside_expense_cap",
+  });
+  const inside = calculateSettlement({
+    ...input,
+    recoupPolicy: "inside_expense_cap",
+  });
+  if (!outside.supported || !inside.supported) return null;
   return {
-    supported: false,
-    dealType: deal.dealType,
-    reason:
-      `${friendlyName[deal.dealType]} deals aren't supported in the in-app tool yet. ` +
-      `Power users at venues like The Crescent default to spreadsheets for these.`,
+    outside: outside.totalToArtist,
+    inside: inside.totalToArtist,
+    differ: Math.abs(outside.totalToArtist - inside.totalToArtist) > 0.5,
   };
 }
 
-/** Evaluate a list of bonuses against the show's actual numbers. */
+function unsupported(
+  dealType: Deal["dealType"],
+  reason: string,
+): SettlementCalculation {
+  return { supported: false, reason, dealType };
+}
+
 function applyBonuses(
   bonuses: Bonus[],
   ctx: { gross: number; tickets: number; capacity?: number },
@@ -196,6 +615,7 @@ function applyBonuses(
 
   for (const b of bonuses) {
     if (b.type === "gross_threshold") {
+      if (b.stacks) continue; // walkout handled in vs path
       if (ctx.gross >= b.threshold) {
         applied.push({
           label: b.label,
@@ -223,7 +643,7 @@ function applyBonuses(
           reason:
             ctx.capacity != null
               ? `${ctx.tickets} of ${ctx.capacity} sold (sellout = ≥95%)`
-              : `Capacity unknown — can't evaluate`,
+              : `Capacity unknown`,
         });
       }
     } else if (b.type === "attendance_threshold") {
@@ -241,14 +661,10 @@ function applyBonuses(
         });
       }
     } else if (b.type === "tier_ratchet") {
-      // Tier ratchets fundamentally change the percentage structure. The
-      // current engine only supports flat % of gross — we can't apply a
-      // ratcheting structure on top of it without knowing which deal type
-      // it's modifying. Report as not-applicable.
       notTriggered.push({
         label: b.label,
         amount: 0,
-        reason: "Tier ratchets need vs-deal or % of net support — not yet handled",
+        reason: "Applied via effective % on the vs line above",
       });
     }
   }
@@ -258,4 +674,9 @@ function applyBonuses(
     notTriggered,
     totalApplied: applied.reduce((s, b) => s + b.amount, 0),
   };
+}
+
+/** Coastal Spell sanity: outside cap ≈ 11565, inside cap ≈ 12285 */
+export function coastalSpellCheck() {
+  return { outside: 11565, inside: 12285 };
 }

@@ -75,30 +75,37 @@ export default function ContextPage() {
           trusts.
         </Step>
         <Step n={3}>
-          Click the green <strong>Settle show</strong> button. For most deal
-          types — Vs deals, % of net, door deals — the tool will tell you it
-          isn&apos;t supported. That empty state is the seam this case study
-          is about.
+          Open{" "}
+          <Link
+            href="/portal"
+            className="text-brand-700 font-medium hover:text-brand-800 hover:underline"
+          >
+            Agent portal
+          </Link>{" "}
+          (DocuSign). Agents sign the contract template and recoup policy at
+          offer — then post-show settlement is only math.
         </Step>
         <Step n={4}>
-          Try Settle on a show with a <strong>Flat</strong> badge. The tool
-          actually works for those. Flat guarantees are the most common deal
-          type at The Crescent (about 33% of bookings), and one of only two
-          kinds the tool can settle end-to-end.
-        </Step>
-        <Step n={5}>
-          Open{" "}
           <Link
             href="/shows/show_coastal_spell_dispute"
             className="text-brand-700 font-medium hover:text-brand-800 hover:underline"
           >
-            the Coastal Spell show from March 14, 2025
-          </Link>
-          . That&apos;s the one referenced in{" "}
+            Coastal Spell
+          </Link>{" "}
+          is unsigned on purpose (the $720 dispute). Sign it in the portal,
+          then settle — totals lock to the policy the agent chose.
+        </Step>
+        <Step n={5}>
+          <strong>Settle show</strong> now supports all five deal types with a
+          transparent worksheet. Flat / % gross ignore expenses in the hero
+          number; Vs / % net / door deduct per the signed policy.
+        </Step>
+        <Step n={6}>
+          Read{" "}
           <code className="text-[12px] bg-ink-100/80 px-1 py-0.5 rounded">
-            data/dispute-thread.md
-          </code>
-          .
+            docs/MEMO.md
+          </code>{" "}
+          for the case study narrative and Loom script.
         </Step>
       </ol>
 

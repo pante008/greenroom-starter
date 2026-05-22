@@ -17,6 +17,10 @@ import {
   type Recoup,
 } from "@/db/schema";
 import { desc, asc, eq, sql, lte } from "drizzle-orm";
+import {
+  requiresOfferAttestation,
+  isTermsLocked,
+} from "@/lib/offerAttestation";
 
 function todayDateString(): string {
   const d = new Date();
@@ -146,7 +150,13 @@ export async function getReports() {
   }
 
   const totalDeals = pastDeals.length;
-  const supportedTypes = ["flat", "percentage_of_gross"];
+  const supportedTypes = [
+    "flat",
+    "percentage_of_gross",
+    "percentage_of_net",
+    "vs",
+    "door",
+  ];
   const supportedCount = pastDeals.filter((d) =>
     supportedTypes.includes(d.dealType),
   ).length;
@@ -230,3 +240,22 @@ export async function getReports() {
 }
 
 export type Reports = Awaited<ReturnType<typeof getReports>>;
+
+/** Agent portal inbox: offers needing signature vs completed. */
+export async function getPortalOfferQueue() {
+  const rows = await getAllShows();
+
+  const pending: typeof rows = [];
+  const signed: typeof rows = [];
+
+  for (const row of rows) {
+    if (!row.deal || !requiresOfferAttestation(row.deal)) continue;
+    if (isTermsLocked(row.deal)) signed.push(row);
+    else pending.push(row);
+  }
+
+  return {
+    pending: pending.slice(-30).reverse(),
+    signed: signed.slice(0, 15),
+  };
+}
